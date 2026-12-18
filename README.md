@@ -1,6 +1,7 @@
 # spork-run (Ruby)
 
 [![CI](https://github.com/spork-run/spork-ruby/actions/workflows/ci.yml/badge.svg)](https://github.com/spork-run/spork-ruby/actions/workflows/ci.yml)
+[![Gem Version](https://img.shields.io/gem/v/spork-run?color=2557d6)](https://rubygems.org/gems/spork-run)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20gems-0-2557d6.svg)](https://spork.run/sdk/ruby)
 [![Ruby 3.1+](https://img.shields.io/badge/ruby-3.1%2B%20%C2%B7%20pure%20stdlib-141413.svg)](https://spork.run/sdk/ruby)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](./LICENSE)
@@ -32,6 +33,8 @@ Or in your `Gemfile`:
 ```ruby
 gem "spork-run"
 ```
+
+Published on [RubyGems](https://rubygems.org/gems/spork-run) · Full docs at [spork.run/sdk/ruby](https://spork.run/sdk/ruby)
 
 ## Quickstart
 
