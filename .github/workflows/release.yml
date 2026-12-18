@@ -20,7 +20,7 @@ jobs:
         with:
           ruby-version: '3.4'
       - run: ruby -Ilib test/test_spork_run.rb
-      - uses: rubygems/configure-rubygems-credentials@v1
+      - uses: rubygems/configure-rubygems-credentials@v2.2.0
         with:
           owner: '258784'
       - run: |
