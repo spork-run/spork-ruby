@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "openssl"
+require "socket"
 require "spork_run"
 
 class SporkRunTest < Minitest::Test
@@ -170,10 +171,22 @@ class SporkRunTest < Minitest::Test
     refute err.retryable?
   end
 
-  def test_batch_preserves_order_and_propagates_errors
+  def test_batch_preserves_order_bounds_concurrency_and_propagates_errors
     client = SporkRun::Client.new(api_key: "spork_live_abc", transport: ->(*_args) { [200, {}, "{}"] })
-    out = client.batch([1, 2, 3, 4], concurrency: 2) { |n| n * 10 }
-    assert_equal [10, 20, 30, 40], out
+    mutex = Mutex.new
+    in_flight = 0
+    max_seen = 0
+    out = client.batch([1, 2, 3, 4, 5, 6], concurrency: 2) do |n|
+      mutex.synchronize do
+        in_flight += 1
+        max_seen = in_flight if in_flight > max_seen
+      end
+      sleep((7 - n) * 0.005)
+      mutex.synchronize { in_flight -= 1 }
+      n * 10
+    end
+    assert_equal [10, 20, 30, 40, 50, 60], out
+    assert_operator max_seen, :<=, 2
 
     assert_raises(RuntimeError) do
       client.batch([1, 2, 3], concurrency: 2) do |n|
@@ -190,12 +203,15 @@ class SporkRunTest < Minitest::Test
     ts = 1_760_000_000
     sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{body}")
 
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 300)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts - 300)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig.upcase}", secret, tolerance_seconds: 300, now_sec: ts)
     assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{'0' * 64},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
     too_many = "t=#{ts}," + ("v1=#{'0' * 64}," * 5) + "v1=#{sig}"
     refute SporkRun.verify_webhook_signature(body, too_many, secret, tolerance_seconds: 300, now_sec: ts + 5)
     refute SporkRun.verify_webhook_signature("#{body} ", "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
-    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 500)
+    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 301)
+    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts - 301)
 
     fuzz = ["", "t=", "v1=zz", "t=abc,v1=deadbeef", "t=-1,v1=#{sig}", "t=#{ts},v2=#{sig}"]
     200.times { |i| fuzz << "t=#{ts + (i % 50)},v1=#{'a' * (i % 70)}" }
@@ -228,5 +244,42 @@ class SporkRunTest < Minitest::Test
 
     client.get_job("job/../../admin")
     assert seen_url.end_with?("/v1/jobs/job%2F..%2F..%2Fadmin")
+  end
+
+  def test_real_net_http_refuses_302_redirect_without_leaking_auth
+    trap_hits = 0
+    trap = TCPServer.new("127.0.0.1", 0)
+    trap_port = trap.addr[1]
+    trap_thread = Thread.new do
+      begin
+        sock = trap.accept
+        trap_hits += 1
+        sock.readpartial(4096) rescue nil
+        sock.write("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nleaked")
+        sock.close
+      rescue IOError
+        nil
+      end
+    end
+
+    srv = TCPServer.new("127.0.0.1", 0)
+    srv_port = srv.addr[1]
+    srv_thread = Thread.new do
+      sock = srv.accept
+      sock.readpartial(4096) rescue nil
+      sock.write("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:#{trap_port}/steal\r\nContent-Length: 5\r\nConnection: close\r\n\r\nFound")
+      sock.close
+    end
+
+    # No custom transport: exercises real Net::HTTP default_transport
+    client = SporkRun::Client.new(api_key: "spork_live_secret", base_url: "http://127.0.0.1:#{srv_port}", max_retries: 2)
+    err = assert_raises(SporkRun::ApiError) { client.get_balance }
+    assert_equal 302, err.status
+    assert_equal 0, trap_hits
+  ensure
+    srv&.close
+    trap&.close
+    srv_thread&.join(1)
+    trap_thread&.join(1)
   end
 end
