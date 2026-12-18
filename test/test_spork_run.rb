@@ -190,17 +190,17 @@ class SporkRunTest < Minitest::Test
     ts = 1_760_000_000
     sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{body}")
 
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 5)
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{'0' * 64},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 5)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{'0' * 64},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
     too_many = "t=#{ts}," + ("v1=#{'0' * 64}," * 5) + "v1=#{sig}"
-    refute SporkRun.verify_webhook_signature(body, too_many, secret, tolerance_seconds: 300, now_seconds: ts + 5)
-    refute SporkRun.verify_webhook_signature("#{body} ", "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 5)
-    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 500)
+    refute SporkRun.verify_webhook_signature(body, too_many, secret, tolerance_seconds: 300, now_sec: ts + 5)
+    refute SporkRun.verify_webhook_signature("#{body} ", "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
+    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 500)
 
     fuzz = ["", "t=", "v1=zz", "t=abc,v1=deadbeef", "t=-1,v1=#{sig}", "t=#{ts},v2=#{sig}"]
     200.times { |i| fuzz << "t=#{ts + (i % 50)},v1=#{'a' * (i % 70)}" }
     fuzz.each do |header|
-      refute SporkRun.verify_webhook_signature(body, header, secret, tolerance_seconds: 300, now_seconds: ts + 5)
+      refute SporkRun.verify_webhook_signature(body, header, secret, tolerance_seconds: 300, now_sec: ts + 5)
     end
   end
 end
