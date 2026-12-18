@@ -1,5 +1,16 @@
 # spork-run (Ruby)
 
+[![CI](https://github.com/spork-run/spork-ruby/actions/workflows/ci.yml/badge.svg)](https://github.com/spork-run/spork-ruby/actions/workflows/ci.yml)
+[![Zero Dependencies](https://img.shields.io/badge/runtime%20gems-0-2557d6.svg)](https://spork.run/sdk/ruby)
+[![Ruby 3.1+](https://img.shields.io/badge/ruby-3.1%2B%20%C2%B7%20pure%20stdlib-141413.svg)](https://spork.run/sdk/ruby)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](./LICENSE)
+
+<p>
+  <a href="https://spork.run/sdk/ruby">
+    <img src="https://spork.run/og/sdk-ruby.png" alt="Spork Ruby SDK (spork-run)" width="720" />
+  </a>
+</p>
+
 Pure-Ruby, zero-dependency SDK for the [Spork API](https://spork.run): **HTML to PDF**, **website screenshots**, **URL to Markdown and JSON extraction**, **background removal**, **WebP/AVIF image transforms**, **Whisper audio transcription (SRT/VTT)**, and **FLUX.2 image generation** on one prepaid credit balance.
 
 Zero runtime gems and no native extensions (no `ext/`, `rmagick`, `libvips`, `grover`, `wicked_pdf`, or `ffmpeg`). Thread-safe with explicit timeouts for Rails, ActiveStorage, and multi-threaded Sidekiq workers.
