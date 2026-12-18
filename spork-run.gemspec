@@ -18,9 +18,10 @@ Gem::Specification.new do |spec|
     "homepage_uri" => spec.homepage,
     "source_code_uri" => "https://github.com/spork-run/spork-ruby",
     "documentation_uri" => "https://spork.run/docs/quickstart",
-    "bug_tracker_uri" => "https://github.com/spork-run/spork-ruby/issues"
+    "bug_tracker_uri" => "https://github.com/spork-run/spork-ruby/issues",
+    "rubygems_mfa_required" => "true"
   }
 
-  spec.files = Dir["lib/**/*.rb", "openapi.snapshot.json", "README.md", "LICENSE"]
+  spec.files = Dir["lib/**/*.rb", "README.md", "LICENSE"]
   spec.require_paths = ["lib"]
 end

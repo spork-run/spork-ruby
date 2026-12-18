@@ -3,7 +3,8 @@
 require "minitest/autorun"
 require "openssl"
 require "socket"
-require "spork_run"
+require "stringio"
+require "spork-run"
 
 class SporkRunTest < Minitest::Test
   def test_screenshot_auth_and_idempotency
@@ -132,10 +133,17 @@ class SporkRunTest < Minitest::Test
     assert_equal "WEBP", img.data
     assert_includes seen[1][:body], "name=\"response\"\r\n\r\nbinary"
 
-    vtt = client.transcribe_file_raw("MP3DATA", filename: "clip.mp3", content_type: "audio/mpeg", params: { "format" => "vtt" })
+    vtt = client.transcribe_file_raw("MP3DATA", filename: "clip.mp3", content_type: "audio/mpeg", params: { response_format: "vtt" })
     assert vtt.text.start_with?("WEBVTT")
     assert_equal "job_vtt", vtt.job_id
     assert_includes seen[2][:body], 'name="file"; filename="clip.mp3"'
+    assert_includes seen[2][:body], "name=\"response_format\"\r\n\r\nvtt"
+
+    # IO upload works & non-file object raises TypeError instead of silent .to_s
+    client.remove_background_file(StringIO.new("IOBYTES"), filename: "shoe.jpg")
+    assert_includes seen[3][:body], "Content-Type: image/jpeg"
+    assert_includes seen[3][:body], "IOBYTES"
+    assert_raises(TypeError) { client.remove_background_file(12345, filename: "bad.png") }
   end
 
   def test_binary_transcribe_raw_delete_and_error
@@ -159,7 +167,7 @@ class SporkRunTest < Minitest::Test
     assert_equal "job_pdf", bin.job_id
     assert_equal 1, bin.credits_charged
 
-    raw = client.transcribe_raw({ "url" => "https://example.com/a.mp3", "format" => "srt" })
+    raw = client.transcribe_raw(audio_url: "https://example.com/a.mp3", response_format: "srt")
     assert_includes raw.text, "00:00:00,000"
     assert_equal 2, raw.credits_charged
 
@@ -281,5 +289,41 @@ class SporkRunTest < Minitest::Test
     trap&.close
     srv_thread&.join(1)
     trap_thread&.join(1)
+  end
+
+  def test_ruby3_kwargs_redacted_inspect_batch_settled_and_parse_webhook
+    captured_body = nil
+    client = SporkRun::Client.new(
+      api_key: "spork_live_super_secret",
+      transport: lambda do |_m, _u, _h, body, _t|
+        captured_body = body
+        [200, {}, '{"job_id":"job_kw","credits_used":1}']
+      end
+    )
+    refute_includes client.inspect, "spork_live_super_secret"
+    res = client.screenshot(url: "https://example.com", viewport_preset: "desktop", idempotency_key: "idem-kw")
+    assert_equal "job_kw", res["job_id"]
+    parsed = JSON.parse(captured_body)
+    assert_equal "https://example.com", parsed["url"]
+    assert_equal "json", parsed["response"]
+
+    client.list_jobs(tool: :bg_remove, status: :succeeded)
+
+    settled = client.batch_settled([1, 2, 3], concurrency: 2) do |n|
+      raise "bad" if n == 2
+
+      n * 10
+    end
+    assert_equal({ ok: true, value: 10 }, settled[0])
+    assert_equal false, settled[1][:ok]
+    assert_equal({ ok: true, value: 30 }, settled[2])
+
+    secret = "whsec_evt"
+    ts = 1_760_000_000
+    payload = '{"event":"job.succeeded","job_id":"job_88"}'
+    sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{payload}")
+    evt = SporkRun.parse_webhook_event(payload, "t=#{ts},v1=#{sig}", secret, now_sec: ts)
+    assert_equal "job_88", evt["job_id"]
+    assert_raises(SporkRun::Error) { SporkRun.parse_webhook_event(payload, "bad", secret, now_sec: ts) }
   end
 end

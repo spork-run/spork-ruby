@@ -3,7 +3,10 @@
 require "cgi"
 require "json"
 require "net/http"
+require "pathname"
 require "securerandom"
+require "socket"
+require "time"
 require "uri"
 
 module SporkRun
@@ -19,6 +22,22 @@ module SporkRun
     Endpoints::TRANSCRIBE,
     Endpoints::IMAGE_GENERATE
   ].freeze
+
+  MIME_BY_EXT = {
+    ".png" => "image/png",
+    ".jpg" => "image/jpeg",
+    ".jpeg" => "image/jpeg",
+    ".webp" => "image/webp",
+    ".avif" => "image/avif",
+    ".gif" => "image/gif",
+    ".mp3" => "audio/mpeg",
+    ".wav" => "audio/wav",
+    ".m4a" => "audio/mp4",
+    ".ogg" => "audio/ogg",
+    ".flac" => "audio/flac",
+    ".mp4" => "video/mp4",
+    ".webm" => "audio/webm"
+  }.freeze
 
   class Client
     def initialize(api_key: nil, base_url: DEFAULT_BASE_URL, timeout: 60, max_retries: 2, auto_idempotency_key: false, transport: nil)
@@ -37,6 +56,10 @@ module SporkRun
       @max_retries = [[0, max_retries.to_i].max, 5].min
       @auto_idempotency_key = !!auto_idempotency_key
       @transport = transport || method(:default_transport)
+    end
+
+    def inspect
+      "#<SporkRun::Client base_url=#{@base_url.inspect} api_key=\"[REDACTED]\">"
     end
 
     def self.new_idempotency_key
@@ -83,19 +106,52 @@ module SporkRun
       results
     end
 
+    def batch_settled(items, concurrency: 8, &block)
+      list = items.to_a
+      return [] if list.empty?
+
+      workers = [[1, concurrency.to_i].max, list.length].min
+      results = Array.new(list.length)
+      queue = Queue.new
+      list.each_with_index { |item, idx| queue << [item, idx] }
+
+      threads = Array.new(workers) do
+        Thread.new do
+          loop do
+            pair = begin
+              queue.pop(true)
+            rescue ThreadError
+              nil
+            end
+            break unless pair
+
+            item, idx = pair
+            begin
+              results[idx] = { ok: true, value: block.call(item) }
+            rescue StandardError => e
+              results[idx] = { ok: false, error: e }
+            end
+          end
+        end
+      end
+
+      threads.each(&:join)
+      results
+    end
+
     def get_balance
       request_json("GET", Endpoints::BALANCE)
     end
 
-    def estimate_cost(params)
-      request_json("POST", Endpoints::ESTIMATE, payload: params)
+    def estimate_cost(params = nil, **kwargs)
+      request_json("POST", Endpoints::ESTIMATE, payload: normalize_params(params, kwargs))
     end
 
     def list_jobs(limit: 25, tool: nil, status: nil, cursor: nil)
       q = { "limit" => [[1, limit.to_i].max, 50].min.to_s }
-      q["tool"] = tool if tool && !tool.empty?
-      q["status"] = status if status && !status.empty?
-      q["cursor"] = cursor if cursor && !cursor.empty?
+      q["tool"] = tool.to_s unless tool.nil? || tool.to_s.empty?
+      q["status"] = status.to_s unless status.nil? || status.to_s.empty?
+      q["cursor"] = cursor.to_s unless cursor.nil? || cursor.to_s.empty?
       request_json("GET", "#{Endpoints::JOBS}?#{URI.encode_www_form(q)}")
     end
 
@@ -120,90 +176,96 @@ module SporkRun
       request_json("GET", Endpoints::BILLING_PACKS)
     end
 
-    def remove_background(params, idempotency_key: nil)
-      request_json("POST", Endpoints::BG_REMOVE, payload: params.merge("response" => "json"), idempotency_key: idempotency_key)
+    def remove_background(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::BG_REMOVE, payload: normalize_params(params, kwargs).merge("response" => "json"), idempotency_key: idempotency_key)
     end
 
-    def remove_background_binary(params, idempotency_key: nil)
-      request_binary("POST", Endpoints::BG_REMOVE, payload: params.merge("response" => "binary"), idempotency_key: idempotency_key)
+    def remove_background_binary(params = nil, idempotency_key: nil, **kwargs)
+      request_binary("POST", Endpoints::BG_REMOVE, payload: normalize_params(params, kwargs).merge("response" => "binary"), idempotency_key: idempotency_key)
     end
 
-    def remove_background_file(file_bytes, filename:, content_type: "application/octet-stream", params: {}, idempotency_key: nil)
-      ct, body = encode_multipart("image_file", file_bytes, filename, content_type, params.merge("response" => "json"))
+    def remove_background_file(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
+      raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
+      ct, body = encode_multipart("image_file", raw_bytes, name, mime, normalize_params(params).merge("response" => "json"))
       decode_json_response(*execute("POST", Endpoints::BG_REMOVE, raw_body: body, content_type: ct, accept: "application/json", idempotency_key: idempotency_key))
     end
 
-    def remove_background_file_binary(file_bytes, filename:, content_type: "application/octet-stream", params: {}, idempotency_key: nil)
-      ct, body = encode_multipart("image_file", file_bytes, filename, content_type, params.merge("response" => "binary"))
+    def remove_background_file_binary(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
+      raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
+      ct, body = encode_multipart("image_file", raw_bytes, name, mime, normalize_params(params).merge("response" => "binary"))
       decode_binary_response(*execute("POST", Endpoints::BG_REMOVE, raw_body: body, content_type: ct, accept: "application/octet-stream, image/*", idempotency_key: idempotency_key))
     end
 
-    def image_transform(params, idempotency_key: nil)
-      request_json("POST", Endpoints::IMAGE, payload: params.merge("response" => "json"), idempotency_key: idempotency_key)
+    def image_transform(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::IMAGE, payload: normalize_params(params, kwargs).merge("response" => "json"), idempotency_key: idempotency_key)
     end
 
-    def image_transform_binary(params, idempotency_key: nil)
-      request_binary("POST", Endpoints::IMAGE, payload: params.merge("response" => "binary"), idempotency_key: idempotency_key)
+    def image_transform_binary(params = nil, idempotency_key: nil, **kwargs)
+      request_binary("POST", Endpoints::IMAGE, payload: normalize_params(params, kwargs).merge("response" => "binary"), idempotency_key: idempotency_key)
     end
 
-    def image_transform_file(file_bytes, filename:, content_type: "application/octet-stream", params: {}, idempotency_key: nil)
-      ct, body = encode_multipart("image_file", file_bytes, filename, content_type, params.merge("response" => "json"))
+    def image_transform_file(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
+      raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
+      ct, body = encode_multipart("image_file", raw_bytes, name, mime, normalize_params(params).merge("response" => "json"))
       decode_json_response(*execute("POST", Endpoints::IMAGE, raw_body: body, content_type: ct, accept: "application/json", idempotency_key: idempotency_key))
     end
 
-    def image_transform_file_binary(file_bytes, filename:, content_type: "application/octet-stream", params: {}, idempotency_key: nil)
-      ct, body = encode_multipart("image_file", file_bytes, filename, content_type, params.merge("response" => "binary"))
+    def image_transform_file_binary(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
+      raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
+      ct, body = encode_multipart("image_file", raw_bytes, name, mime, normalize_params(params).merge("response" => "binary"))
       decode_binary_response(*execute("POST", Endpoints::IMAGE, raw_body: body, content_type: ct, accept: "application/octet-stream, image/*", idempotency_key: idempotency_key))
     end
 
-    def html_to_pdf(params, idempotency_key: nil)
-      request_json("POST", Endpoints::PDF, payload: params.merge("response" => "json"), idempotency_key: idempotency_key)
+    def html_to_pdf(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::PDF, payload: normalize_params(params, kwargs).merge("response" => "json"), idempotency_key: idempotency_key)
     end
 
-    def html_to_pdf_binary(params, idempotency_key: nil)
-      request_binary("POST", Endpoints::PDF, payload: params.merge("response" => "binary"), idempotency_key: idempotency_key)
+    def html_to_pdf_binary(params = nil, idempotency_key: nil, **kwargs)
+      request_binary("POST", Endpoints::PDF, payload: normalize_params(params, kwargs).merge("response" => "binary"), idempotency_key: idempotency_key)
     end
 
-    def screenshot(params, idempotency_key: nil)
-      request_json("POST", Endpoints::SCREENSHOT, payload: params.merge("response" => "json"), idempotency_key: idempotency_key)
+    def screenshot(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::SCREENSHOT, payload: normalize_params(params, kwargs).merge("response" => "json"), idempotency_key: idempotency_key)
     end
 
-    def screenshot_binary(params, idempotency_key: nil)
-      request_binary("POST", Endpoints::SCREENSHOT, payload: params.merge("response" => "binary"), idempotency_key: idempotency_key)
+    def screenshot_binary(params = nil, idempotency_key: nil, **kwargs)
+      request_binary("POST", Endpoints::SCREENSHOT, payload: normalize_params(params, kwargs).merge("response" => "binary"), idempotency_key: idempotency_key)
     end
 
-    def url_to_markdown(params, idempotency_key: nil)
-      request_json("POST", Endpoints::MARKDOWN, payload: params, idempotency_key: idempotency_key)
+    def url_to_markdown(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::MARKDOWN, payload: normalize_params(params, kwargs), idempotency_key: idempotency_key)
     end
 
-    def url_to_json(params, idempotency_key: nil)
-      request_json("POST", Endpoints::EXTRACT, payload: params, idempotency_key: idempotency_key)
+    def url_to_json(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::EXTRACT, payload: normalize_params(params, kwargs), idempotency_key: idempotency_key)
     end
 
-    def transcribe(params, idempotency_key: nil)
-      request_json("POST", Endpoints::TRANSCRIBE, payload: params.merge("response" => "json"), idempotency_key: idempotency_key)
+    def transcribe(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::TRANSCRIBE, payload: normalize_params(params, kwargs).merge("response" => "json"), idempotency_key: idempotency_key)
     end
 
-    def transcribe_raw(params, idempotency_key: nil)
-      decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, payload: params.merge("response" => "raw"), accept: "text/plain, text/vtt, application/x-subrip", idempotency_key: idempotency_key))
+    def transcribe_raw(params = nil, idempotency_key: nil, **kwargs)
+      decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, payload: normalize_params(params, kwargs).merge("response" => "raw"), accept: "text/plain, text/vtt, application/x-subrip", idempotency_key: idempotency_key))
     end
 
-    def transcribe_file(file_bytes, filename:, content_type: "application/octet-stream", params: {}, idempotency_key: nil)
-      ct, body = encode_multipart("file", file_bytes, filename, content_type, params.merge("response" => "json"))
+    def transcribe_file(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
+      raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
+      ct, body = encode_multipart("file", raw_bytes, name, mime, normalize_params(params).merge("response" => "json"))
       decode_json_response(*execute("POST", Endpoints::TRANSCRIBE, raw_body: body, content_type: ct, accept: "application/json", idempotency_key: idempotency_key))
     end
 
-    def transcribe_file_raw(file_bytes, filename:, content_type: "application/octet-stream", params: {}, idempotency_key: nil)
-      ct, body = encode_multipart("file", file_bytes, filename, content_type, params.merge("response" => "raw"))
+    def transcribe_file_raw(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
+      raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
+      ct, body = encode_multipart("file", raw_bytes, name, mime, normalize_params(params).merge("response" => "raw"))
       decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, raw_body: body, content_type: ct, accept: "text/plain, text/vtt, application/x-subrip", idempotency_key: idempotency_key))
     end
 
-    def generate_image(params, idempotency_key: nil)
-      request_json("POST", Endpoints::IMAGE_GENERATE, payload: params.merge("response" => "json"), idempotency_key: idempotency_key)
+    def generate_image(params = nil, idempotency_key: nil, **kwargs)
+      request_json("POST", Endpoints::IMAGE_GENERATE, payload: normalize_params(params, kwargs).merge("response" => "json"), idempotency_key: idempotency_key)
     end
 
-    def generate_image_binary(params, idempotency_key: nil)
-      request_binary("POST", Endpoints::IMAGE_GENERATE, payload: params.merge("response" => "binary"), idempotency_key: idempotency_key)
+    def generate_image_binary(params = nil, idempotency_key: nil, **kwargs)
+      request_binary("POST", Endpoints::IMAGE_GENERATE, payload: normalize_params(params, kwargs).merge("response" => "binary"), idempotency_key: idempotency_key)
     end
 
     def get_webhook_secret
@@ -225,24 +287,63 @@ module SporkRun
 
     private
 
+    def normalize_params(params, kwargs = nil)
+      out = {}
+      if params
+        raise TypeError, "params must be a Hash" unless params.is_a?(Hash)
+
+        params.each { |k, v| out[k.to_s] = v }
+      end
+      kwargs&.each { |k, v| out[k.to_s] = v }
+      out
+    end
+
+    def resolve_file_input(file, filename: nil, content_type: nil)
+      inferred_name = filename
+      raw_bytes = case file
+                  when String
+                    file
+                  when Pathname
+                    inferred_name ||= file.basename.to_s
+                    file.binread
+                  else
+                    unless file.respond_to?(:read)
+                      raise TypeError, "file must be a binary String, Pathname, File, or IO object (got #{file.class})"
+                    end
+
+                    inferred_name ||= File.basename(file.path) if file.respond_to?(:path) && file.path
+                    file.read.to_s
+                  end
+
+      final_name = inferred_name.to_s.empty? ? "upload" : inferred_name.to_s
+      final_ct = content_type
+      if final_ct.nil? || final_ct.empty?
+        final_ct = MIME_BY_EXT[File.extname(final_name).downcase] || "application/octet-stream"
+      end
+      [raw_bytes, final_name, final_ct]
+    end
+
     def encode_multipart(file_field, file_bytes, filename, content_type, fields)
       boundary = "spork-#{SecureRandom.hex(16)}"
       safe_name = filename.to_s.tr("\"\r\n", "")
       safe_name = "upload" if safe_name.empty?
+      safe_ct = content_type.to_s.tr("\r\n", "")
+      safe_ct = "application/octet-stream" if safe_ct.empty?
       parts = []
-      parts << +"--#{boundary}\r\nContent-Disposition: form-data; name=\"#{file_field}\"; filename=\"#{safe_name}\"\r\nContent-Type: #{content_type}\r\n\r\n"
-      parts << file_bytes.to_s.b
+      parts << +"--#{boundary}\r\nContent-Disposition: form-data; name=\"#{file_field}\"; filename=\"#{safe_name}\"\r\nContent-Type: #{safe_ct}\r\n\r\n"
+      parts << file_bytes.b
       parts << +"\r\n"
       fields.each do |k, v|
         next if v.nil?
 
+        safe_k = k.to_s.tr("\"\r\n", "")
         val = case v
               when true then "true"
               when false then "false"
               when Hash, Array then JSON.generate(v)
               else v.to_s
               end
-        parts << +"--#{boundary}\r\nContent-Disposition: form-data; name=\"#{k}\"\r\n\r\n#{val}\r\n"
+        parts << +"--#{boundary}\r\nContent-Disposition: form-data; name=\"#{safe_k}\"\r\n\r\n#{val}\r\n"
       end
       parts << +"--#{boundary}--\r\n"
       body = parts.map(&:b).join
@@ -253,8 +354,10 @@ module SporkRun
       uri = URI.parse(url)
       http = Net::HTTP.new(uri.host, uri.port)
       http.use_ssl = uri.scheme == "https"
-      http.open_timeout = timeout
+      http.open_timeout = [10, timeout].min
+      http.ssl_timeout = [10, timeout].min if http.respond_to?(:ssl_timeout=)
       http.read_timeout = timeout
+      http.write_timeout = timeout if http.respond_to?(:write_timeout=)
 
       req_class = case method
                   when "GET" then Net::HTTP::Get
@@ -276,7 +379,14 @@ module SporkRun
       return nil if val.nil?
 
       s = val.to_s.strip
-      /\A\d+\z/.match?(s) ? s.to_i : nil
+      return s.to_i if /\A\d+\z/.match?(s)
+
+      begin
+        delta = (Time.httpdate(s) - Time.now).ceil
+        delta.negative? ? 0 : delta
+      rescue ArgumentError
+        nil
+      end
     end
 
     def execute(method, path, payload: nil, raw_body: nil, content_type: nil, accept: "application/json", idempotency_key: nil)
@@ -311,20 +421,21 @@ module SporkRun
           norm_headers = {}
           raw_headers.each { |k, v| norm_headers[k.to_s.downcase] = v.to_s }
           last = [status.to_i, norm_headers, body.to_s]
-        rescue Timeout::Error, IOError, SystemCallError
-          raise if !can_retry || i == attempts - 1
+        rescue Timeout::Error, IOError, SystemCallError, SocketError => e
+          raise TransportError, "Spork HTTP transport error: #{e.message}" if !can_retry || i == attempts - 1
 
-          sleep([4.0, 0.3 * (2**i)].min)
+          sleep([4.0, 0.3 * (2**i)].min + (rand * 0.4))
           next
         end
 
         status = last[0]
-        return last if !can_retry || i == attempts - 1 || ![429, 502, 503].include?(status)
+        return last if !can_retry || i == attempts - 1 || ![429, 502, 503, 504].include?(status)
 
         retry_after = parse_retry_after(last[1]["retry-after"])
         return last if status == 429 && retry_after && retry_after > 30
 
-        delay = retry_after && retry_after.positive? ? [15.0, retry_after.to_f].min : [4.0, 0.3 * (2**i)].min
+        jitter = rand * 0.4
+        delay = retry_after && retry_after.positive? ? retry_after.to_f + jitter : [4.0, 0.3 * (2**i)].min + jitter
         sleep(delay)
       end
 
@@ -344,7 +455,8 @@ module SporkRun
         message: parsed["message"].is_a?(String) ? parsed["message"] : "Spork API error (HTTP #{status})",
         request_id: headers["x-request-id"],
         details: parsed,
-        retry_after_seconds: parse_retry_after(headers["retry-after"])
+        retry_after_seconds: parse_retry_after(headers["retry-after"]),
+        raw_body: body.empty? ? nil : body[0, 2000]
       )
     end
 
