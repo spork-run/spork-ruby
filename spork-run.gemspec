@@ -8,8 +8,8 @@ Gem::Specification.new do |spec|
   spec.authors = ["Spork (Family Media LLC)"]
   spec.email = ["dev@spork.run"]
 
-  spec.summary = "Zero-dependency Ruby SDK for the Spork API."
-  spec.description = "Call Spork's 8 web, document, image, audio, and FLUX.2 generation APIs from Ruby with zero runtime dependencies, safe idempotent retries, concurrency batching, and HMAC webhook verification."
+  spec.summary = "Zero-dependency Ruby SDK for HTML to PDF, screenshots, URL to Markdown, background removal, WebP/AVIF transforms, Whisper SRT, and FLUX.2."
+  spec.description = "Pure-Ruby API client (zero runtime gems, no native extensions, no Chrome/ImageMagick/ffmpeg) for Rails and Sidekiq: website screenshots, HTML to PDF, URL to Markdown and JSON extraction, background removal, WebP/AVIF image transforms, Whisper audio transcription (SRT/VTT), and FLUX.2 image generation with safe idempotent retries, concurrency batching, and HMAC webhook verification."
   spec.homepage = "https://spork.run/sdk/ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.1.0"
