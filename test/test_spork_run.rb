@@ -2,63 +2,205 @@
 
 require "minitest/autorun"
 require "openssl"
-require_relative "../lib/spork_run"
+require "spork_run"
 
-class SporkRunClientTest < Minitest::Test
-  def test_auth_headers_and_idempotency
-    captured = nil
-    transport = lambda do |method, url, headers, body, _timeout|
-      captured = { method: method, url: url, headers: headers, body: body }
-      [200, { "content-type" => "application/json", "x-request-id" => "req_1" }, '{"job_id":"job_1","credits_used":1}']
-    end
+class SporkRunTest < Minitest::Test
+  def test_screenshot_auth_and_idempotency
+    captured = {}
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |method, url, headers, body, _timeout|
+        captured = { method: method, url: url, headers: headers, body: body }
+        [200, { "content-type" => "application/json" }, '{"job_id":"job_1","credits_used":1,"url":"https://cdn.spork.run/1.png"}']
+      end
+    )
 
-    client = SporkRun::Client.new(api_key: "spork_live_abc", transport: transport)
     res = client.screenshot({ "url" => "https://example.com" }, idempotency_key: "idem-1")
     assert_equal "job_1", res["job_id"]
+    assert_equal "POST", captured[:method]
+    assert_equal "https://api.spork.run/v1/screenshot", captured[:url]
     assert_equal "Bearer spork_live_abc", captured[:headers]["Authorization"]
     assert_equal "idem-1", captured[:headers]["Idempotency-Key"]
     assert captured[:headers]["X-Spork-SDK"].start_with?("spork-ruby/")
   end
 
-  def test_retries_429_with_auto_idempotency
-    calls = 0
-    transport = lambda do |_method, _url, _headers, _body, _timeout|
-      calls += 1
-      if calls == 1
-        [429, { "retry-after" => "0" }, '{"error":"concurrency_limit_exceeded","message":"Busy"}']
-      else
-        [200, {}, '{"job_id":"job_2","markdown":"# Hello"}']
+  def test_env_api_key_fallback
+    prev = ENV["SPORK_API_KEY"]
+    ENV["SPORK_API_KEY"] = "spork_live_env_rb"
+    got_auth = nil
+    client = SporkRun::Client.new(
+      transport: lambda do |_method, _url, headers, _body, _timeout|
+        got_auth = headers["Authorization"]
+        [200, {}, '{"credits_remaining":100}']
       end
-    end
-
-    client = SporkRun::Client.new(api_key: "spork_live_abc", auto_idempotency_key: true, transport: transport)
-    out = client.url_to_markdown({ "url" => "https://example.com" })
-    assert_equal 2, calls
-    assert_equal "# Hello", out["markdown"]
+    )
+    bal = client.get_balance
+    assert_equal 100, bal["credits_remaining"]
+    assert_equal "Bearer spork_live_env_rb", got_auth
+  ensure
+    prev.nil? ? ENV.delete("SPORK_API_KEY") : ENV["SPORK_API_KEY"] = prev
   end
 
-  def test_binary_and_batch
-    transport = lambda do |_method, _url, _headers, _body, _timeout|
-      [200, { "content-type" => "application/pdf", "x-job-id" => "job_pdf", "x-credits-charged" => "1" }, "%PDF-1.4"]
-    end
-    client = SporkRun::Client.new(api_key: "spork_live_abc", transport: transport)
+  def test_retries_429_with_identical_idempotency_key
+    keys = []
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      auto_idempotency_key: true,
+      transport: lambda do |_m, _u, headers, _b, _t|
+        keys << headers["Idempotency-Key"]
+        if keys.length == 1
+          [429, { "retry-after" => "0" }, '{"error":"concurrency_limit_exceeded","message":"Busy"}']
+        else
+          [200, {}, '{"job_id":"job_2","markdown":"# Hi"}']
+        end
+      end
+    )
+
+    out = client.url_to_markdown({ "url" => "https://example.com" })
+    assert_equal 2, keys.length
+    refute_nil keys[0]
+    assert_equal keys[0], keys[1]
+    assert_equal "# Hi", out["markdown"]
+  end
+
+  def test_bails_out_on_long_retry_after_and_no_retry_without_key
+    calls = 0
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      auto_idempotency_key: true,
+      transport: lambda do |_m, _u, _h, _b, _t|
+        calls += 1
+        [429, { "retry-after" => "60" }, '{"error":"rate_limited","message":"Slow down"}']
+      end
+    )
+    err = assert_raises(SporkRun::ApiError) { client.screenshot({ "url" => "https://example.com" }) }
+    assert_equal 1, calls
+    assert_equal 60, err.retry_after_seconds
+    assert err.rate_limited?
+    assert err.retryable?
+    refute err.insufficient_credits?
+
+    calls2 = 0
+    client2 = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |_m, _u, _h, _b, _t|
+        calls2 += 1
+        [503, {}, '{"error":"unavailable","message":"Retry"}']
+      end
+    )
+    err2 = assert_raises(SporkRun::ApiError) { client2.screenshot({ "url" => "https://example.com" }) }
+    assert_equal 1, calls2
+    assert err2.retryable?
+  end
+
+  def test_html_502_error_page
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      max_retries: 0,
+      transport: ->(*_args) { [502, { "content-type" => "text/html" }, "<html><body>502</body></html>"] }
+    )
+    err = assert_raises(SporkRun::ApiError) { client.get_balance }
+    assert_equal 502, err.status
+    assert_equal "http_502", err.code
+    assert err.retryable?
+  end
+
+  def test_multipart_file_uploads
+    seen = []
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |_method, url, headers, body, _timeout|
+        seen << { url: url, ct: headers["Content-Type"], body: body }
+        if url.end_with?("/v1/bg-remove")
+          [200, {}, '{"job_id":"job_bg","url":"https://cdn.spork.run/cut.png"}']
+        elsif url.end_with?("/v1/image")
+          [200, { "content-type" => "image/webp", "x-job-id" => "job_img", "x-credits-charged" => "1" }, "WEBP"]
+        else
+          [200, { "content-type" => "text/vtt", "x-job-id" => "job_vtt", "x-credits-charged" => "1" }, "WEBVTT\n\n00:00.000 --> 00:01.000\nHi\n"]
+        end
+      end
+    )
+
+    bg = client.remove_background_file("PNGDATA", filename: "photo.png", content_type: "image/png", params: { "crop" => true })
+    assert_equal "job_bg", bg["job_id"]
+    assert seen[0][:ct].start_with?("multipart/form-data; boundary=")
+    assert_includes seen[0][:body], 'name="image_file"; filename="photo.png"'
+    assert_includes seen[0][:body], "PNGDATA"
+
+    img = client.image_transform_file_binary("JPGDATA", filename: "hero.jpg", content_type: "image/jpeg", params: { "width" => 600 })
+    assert_equal "WEBP", img.data
+    assert_includes seen[1][:body], "name=\"response\"\r\n\r\nbinary"
+
+    vtt = client.transcribe_file_raw("MP3DATA", filename: "clip.mp3", content_type: "audio/mpeg", params: { "format" => "vtt" })
+    assert vtt.text.start_with?("WEBVTT")
+    assert_equal "job_vtt", vtt.job_id
+    assert_includes seen[2][:body], 'name="file"; filename="clip.mp3"'
+  end
+
+  def test_binary_transcribe_raw_delete_and_error
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |method, url, _h, _b, _t|
+        if url.end_with?("/v1/pdf")
+          [200, { "content-type" => "application/pdf", "x-job-id" => "job_pdf", "x-credits-charged" => "1" }, "%PDF-1.4"]
+        elsif url.end_with?("/v1/transcribe")
+          [200, { "content-type" => "application/x-subrip", "x-job-id" => "job_srt", "x-credits-charged" => "2" }, "1\n00:00:00,000 --> 00:00:02,000\nHi\n"]
+        elsif method == "DELETE" && url.end_with?("/v1/jobs/job_pdf")
+          [200, {}, '{"purged":true,"job_id":"job_pdf","r2_deleted":true}']
+        else
+          [402, {}, '{"error":"insufficient_credits","message":"Top up"}']
+        end
+      end
+    )
+
     bin = client.html_to_pdf_binary({ "html" => "<h1>Hi</h1>", "store" => false })
     assert_equal "%PDF-1.4", bin.data
     assert_equal "job_pdf", bin.job_id
     assert_equal 1, bin.credits_charged
 
-    out = client.batch([1, 2, 3, 4, 5], concurrency: 2) { |n| n * 10 }
-    assert_equal [10, 20, 30, 40, 50], out
+    raw = client.transcribe_raw({ "url" => "https://example.com/a.mp3", "format" => "srt" })
+    assert_includes raw.text, "00:00:00,000"
+    assert_equal 2, raw.credits_charged
+
+    purged = client.delete_job("job_pdf")
+    assert_equal true, purged["purged"]
+
+    err = assert_raises(SporkRun::ApiError) { client.screenshot({ "url" => "https://example.com" }) }
+    assert err.insufficient_credits?
+    refute err.retryable?
   end
 
-  def test_verify_webhook_signature
+  def test_batch_preserves_order_and_propagates_errors
+    client = SporkRun::Client.new(api_key: "spork_live_abc", transport: ->(*_args) { [200, {}, "{}"] })
+    out = client.batch([1, 2, 3, 4], concurrency: 2) { |n| n * 10 }
+    assert_equal [10, 20, 30, 40], out
+
+    assert_raises(RuntimeError) do
+      client.batch([1, 2, 3], concurrency: 2) do |n|
+        raise "boom" if n == 2
+
+        n
+      end
+    end
+  end
+
+  def test_verify_webhook_signature_rotated_utf8_and_fuzz
     secret = "whsec_test_123"
-    body = '{"event":"job.succeeded","job_id":"job_1"}'
+    body = '{"event":"job.succeeded","job_id":"job_1","title":"Café 日本語 🚀"}'
     ts = 1_760_000_000
     sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{body}")
 
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, now_sec: ts + 5)
-    refute SporkRun.verify_webhook_signature("#{body} ", "t=#{ts},v1=#{sig}", secret, now_sec: ts + 5)
-    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, now_sec: ts + 500)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 5)
+    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{'0' * 64},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 5)
+    too_many = "t=#{ts}," + ("v1=#{'0' * 64}," * 5) + "v1=#{sig}"
+    refute SporkRun.verify_webhook_signature(body, too_many, secret, tolerance_seconds: 300, now_seconds: ts + 5)
+    refute SporkRun.verify_webhook_signature("#{body} ", "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 5)
+    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_seconds: ts + 500)
+
+    fuzz = ["", "t=", "v1=zz", "t=abc,v1=deadbeef", "t=-1,v1=#{sig}", "t=#{ts},v2=#{sig}"]
+    200.times { |i| fuzz << "t=#{ts + (i % 50)},v1=#{'a' * (i % 70)}" }
+    fuzz.each do |header|
+      refute SporkRun.verify_webhook_signature(body, header, secret, tolerance_seconds: 300, now_seconds: ts + 5)
+    end
   end
 end
