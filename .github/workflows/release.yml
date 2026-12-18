@@ -20,6 +20,9 @@ jobs:
         with:
           ruby-version: '3.4'
       - run: ruby -Ilib test/test_spork_run.rb
-      - uses: rubygems/release-gem@v1
+      - uses: rubygems/configure-rubygems-credentials@v1
         with:
           owner: '258784'
+      - run: |
+          gem build spork-run.gemspec
+          gem push spork-run-*.gem
