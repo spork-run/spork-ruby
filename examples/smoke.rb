@@ -71,4 +71,38 @@ purged = spork.delete_job(shot["job_id"])
 raise "Expected purged=true" unless purged["purged"] == true
 puts "9. delete_job: purged=#{purged["purged"]} r2_deleted=#{purged["r2_deleted"]}"
 
+cutout = spork.remove_background_binary(
+  image_url: "https://spork.run/samples/lamp.jpg",
+  store: false
+)
+raise "Expected PNG cutout bytes" unless cutout.data.byteslice(0, 4) == "\x89PNG".b
+puts "10. remove_background_binary: bytes=#{cutout.data.bytesize} job_id=#{cutout.job_id}"
+
+srt = spork.transcribe_raw(
+  audio_url: "https://spork.run/samples/jfk-moon.mp3",
+  response_format: "srt"
+)
+raise "Expected SRT timestamps" unless srt.text.include?("-->")
+puts "11. transcribe_raw (SRT): chars=#{srt.text.length} job_id=#{srt.job_id}"
+
+extracted = spork.url_to_json(
+  url: "https://example.com",
+  schema: { "type" => "object", "properties" => { "title" => { "type" => "string" } }, "required" => ["title"] }
+)
+raise "Expected structured JSON data" unless extracted["data"].is_a?(Hash)
+puts "12. url_to_json: job_id=#{extracted["job_id"]} data=#{extracted["data"]}"
+
+if bal["tier"] != "free"
+  gen = spork.generate_image_binary(
+    prompt: "minimalist yellow spork icon on white background",
+    model: SporkRun::FluxModel::KLEIN_4B,
+    aspect_ratio: SporkRun::AspectRatio::R_1_1,
+    store: false
+  )
+  raise "Expected FLUX.2 image bytes" unless gen.data.bytesize > 500
+  puts "13. generate_image_binary (FLUX.2): bytes=#{gen.data.bytesize} job_id=#{gen.job_id}"
+else
+  puts "13. generate_image_binary (FLUX.2): skipped on tier=free"
+end
+
 puts "ALL LIVE SMOKE CHECKS PASSED"
