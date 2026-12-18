@@ -17,8 +17,13 @@ module SporkRun
 
       k = k.strip
       v = v.strip
-      if k == "t" && /\A\d+\z/.match?(v)
-        ts = v.to_i
+      if k == "t"
+        return false if !ts.nil? || !/\A[0-9]+\z/.match?(v)
+
+        parsed = v.to_i
+        return false if parsed <= 0
+
+        ts = parsed
       elsif k == "v1" && /\A[0-9a-fA-F]{64}\z/.match?(v) && signatures.length < 5
         signatures << v.downcase
       end

@@ -326,4 +326,35 @@ class SporkRunTest < Minitest::Test
     assert_equal "job_88", evt["job_id"]
     assert_raises(SporkRun::Error) { SporkRun.parse_webhook_event(payload, "bad", secret, now_sec: ts) }
   end
+
+  def test_ephyra_parity_503_retry_after_strict_webhook_and_crlf_guards
+    assert_raises(ArgumentError) { SporkRun::Client.new(api_key: "spork_live_abc\r\nX-Evil: 1") }
+    assert_raises(ArgumentError) { SporkRun::Client.new(api_key: "spork_live_abc\0null") }
+    assert_raises(ArgumentError) { SporkRun::Client.new(api_key: "spork_live_abc", base_url: "https://api.spork.run\r\n") }
+
+    calls = 0
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      max_retries: 2,
+      transport: lambda do |_m, _u, _h, _b, _t|
+        calls += 1
+        [503, { "retry-after" => "86400" }, '{"error":"service_maintenance","message":"maintenance"}']
+      end
+    )
+    err = assert_raises(SporkRun::ApiError) { client.get_balance }
+    assert_equal 503, err.status
+    assert_equal 86_400, err.retry_after_seconds
+    assert_equal 1, calls
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2.0
+
+    secret = "whsec_strict"
+    ts = 1_760_000_000
+    body = '{"event":"job.succeeded"}'
+    sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{body}")
+    refute SporkRun.verify_webhook_signature(body, "t=#{ts},t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, "t=bad,t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, "t=+#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, "t=0,v1=#{sig}", secret, tolerance_seconds: 300, now_sec: 0)
+  end
 end

@@ -42,10 +42,14 @@ module SporkRun
   class Client
     def initialize(api_key: nil, base_url: DEFAULT_BASE_URL, timeout: 60, max_retries: 2, auto_idempotency_key: false, transport: nil)
       resolved = api_key.nil? ? ENV["SPORK_API_KEY"].to_s : api_key.to_s
-      trimmed_key = resolved.strip
+      trimmed_key = resolved.gsub(/\A[ \t]+|[ \t]+\z/, "")
       raise ArgumentError, "SporkRun::Client requires a non-empty api_key (or SPORK_API_KEY env var)." if trimmed_key.empty?
+      raise ArgumentError, "SporkRun::Client api_key must not contain control characters." if /[\x00-\x1f\x7f]/.match?(trimmed_key)
 
-      uri = URI.parse(base_url.to_s.strip.sub(%r{/+\z}, ""))
+      raw_base = base_url.to_s
+      raise ArgumentError, "SporkRun::Client base_url must not contain control characters." if /[\x00-\x1f\x7f]/.match?(raw_base)
+
+      uri = URI.parse(raw_base.strip.sub(%r{/+\z}, ""))
       unless %w[https http].include?(uri.scheme) && uri.host && !uri.host.empty?
         raise ArgumentError, "SporkRun::Client base_url must be a valid https:// or http:// URL."
       end
@@ -432,7 +436,7 @@ module SporkRun
         return last if !can_retry || i == attempts - 1 || ![429, 502, 503, 504].include?(status)
 
         retry_after = parse_retry_after(last[1]["retry-after"])
-        return last if status == 429 && retry_after && retry_after > 30
+        return last if retry_after && retry_after > 30
 
         jitter = rand * 0.4
         delay = retry_after && retry_after.positive? ? retry_after.to_f + jitter : [4.0, 0.3 * (2**i)].min + jitter
