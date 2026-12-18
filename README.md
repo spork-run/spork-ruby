@@ -1,12 +1,12 @@
 # spork-run (Ruby)
 
-Official zero-dependency Ruby SDK for [Spork API](https://spork.run) — 8 pay-as-you-go web, document, image, audio, and FLUX.2 generation tools on one prepaid credit balance.
+Official zero-dependency Ruby SDK for the [Spork API](https://spork.run): 8 pay-as-you-go web, document, image, audio, and FLUX.2 generation tools on one prepaid credit balance.
 
-- **Zero runtime dependencies** — Ruby 3.1+ stdlib only (`net/http`, `json`, `openssl`).
-- **Drop-in HTTP transport** — pass a custom `transport:` proc for Faraday, HTTPX, proxies, or tests.
-- **Safe retries** — retries `429` (honoring `Retry-After`) and `502`/`503` only on `GET` or calls with an `Idempotency-Key`.
-- **Concurrency helper** — `spork.batch(items, concurrency: 8) { |item| ... }` preserves input order.
-- **Zero-storage binary mode** — stream PDF, PNG, WebP, and AVIF bytes directly with `"store" => false`.
+- **Zero runtime dependencies**: Ruby 3.1+ stdlib only (`net/http`, `json`, `openssl`). Auto-loads via Bundler (`gem "spork-run"`).
+- **Idiomatic Ruby 3 kwargs**: Accepts keyword arguments (`url: "..."`) or string/symbol hashes, plus `Pathname`, `IO`/`StringIO`, or raw bytes for file uploads.
+- **Drop-in HTTP transport**: Pass a custom `transport:` proc for Faraday, HTTPX, proxies, or tests.
+- **Safe retries**: Retries `429` (numeric and HTTP-date `Retry-After` up to 30s), `502`/`503`/`504`, and socket/timeout errors with jitter, only on `GET` or calls with an `Idempotency-Key`.
+- **Bounded concurrency**: `spork.batch` (fail-fast) and `spork.batch_settled` (partial results preserved) preserve input order.
 
 ## Install
 
@@ -14,54 +14,73 @@ Official zero-dependency Ruby SDK for [Spork API](https://spork.run) — 8 pay-a
 gem install spork-run
 ```
 
+Or in your `Gemfile`:
+
+```ruby
+gem "spork-run"
+```
+
 ## Quickstart
 
 ```ruby
-require "spork_run"
+require "spork-run"
 
-spork = SporkRun::Client.new(
-  api_key: ENV.fetch("SPORK_API_KEY"),
-  auto_idempotency_key: true
-)
+# Reads ENV["SPORK_API_KEY"] automatically when api_key: is omitted
+spork = SporkRun::Client.new(auto_idempotency_key: true)
 
 # Website screenshot (1 credit = $0.005)
 shot = spork.screenshot(
-  "url" => "https://stripe.com",
-  "viewport_preset" => "desktop",
-  "block_banners" => true
+  url: "https://stripe.com",
+  viewport_preset: "desktop",
+  block_banners: true
 )
 puts shot["url"]
 
 # Zero-storage PDF invoice
 pdf = spork.html_to_pdf_binary(
-  "html" => "<h1>Invoice #1042</h1><p>Total: $240.00</p>",
-  "format" => "A4",
-  "print_background" => true,
-  "store" => false
+  html: "<h1>Invoice #1042</h1><p>Total: $240.00</p>",
+  format: "A4",
+  print_background: true,
+  store: false
 )
 File.binwrite("invoice.pdf", pdf.data)
 ```
 
-## File Uploads, Raw Captions & Error Helpers
+## File Uploads, Batching & Error Helpers
 
-- `SporkRun::Client.new(auto_idempotency_key: true)` reads `ENV["SPORK_API_KEY"]` when `api_key:` is omitted.
-- Multipart uploads: `remove_background_file`, `remove_background_file_binary`, `image_transform_file`, `image_transform_file_binary`, `transcribe_file`, `transcribe_file_raw`.
-- Raw SRT/VTT/text captions: `transcribe_raw` and `transcribe_file_raw` return `SporkRun::RawTextResult`.
-- Queue-worker helpers on `SporkRun::ApiError`: `retryable?`, `rate_limited?`, `insufficient_credits?`.
+```ruby
+require "pathname"
+
+# Multipart upload accepts Pathname, IO/File/StringIO, or binary String
+cutout = spork.remove_background_file_binary(Pathname("product.jpg"), params: { crop: true, store: false })
+srt = spork.transcribe_file_raw(Pathname("clip.mp3"), params: { response_format: "srt" })
+
+# Preserve partial results across concurrent calls
+results = spork.batch_settled(urls, concurrency: 8) { |u| spork.url_to_markdown(url: u, only_main_content: true) }
+```
+
+- **Exception hierarchy**: `SporkRun::Error` base class, `SporkRun::TransportError` for network/timeout failures, and `SporkRun::ApiError` with `retryable?`, `rate_limited?`, `insufficient_credits?`, and `raw_body`.
 
 ## Verify Webhook Signatures
 
 ```ruby
-ok = SporkRun.verify_webhook_signature(
+event = SporkRun.parse_webhook_event(
   request.raw_post,
-  request.headers["X-Spork-Signature"],
+  request.headers[SporkRun::WEBHOOK_SIGNATURE_HEADER],
   ENV.fetch("SPORK_WEBHOOK_SECRET")
 )
 ```
 
+## Security & Supply Chain
+
+- **Zero runtime gems & plain source**: Pure Ruby stdlib only, MFA enforced (`rubygems_mfa_required = true`), no native extensions, and no telemetry.
+- **Safe defaults**: Refuses automatic `3xx` redirects so `Authorization` headers never leak cross-origin; `#inspect` redacts API keys from logs.
+- **Verified releases**: Published from public GitHub Actions via RubyGems OIDC Trusted Publishing. See [SECURITY.md](https://github.com/spork-run/.github/blob/main/SECURITY.md).
+
 ## Links
 
-- Docs & API Reference: https://spork.run/docs/quickstart
+- Docs & Quickstart: https://spork.run/docs/quickstart
+- Pricing: https://spork.run/pricing
 - OpenAPI 3.1 Spec: https://api.spork.run/openapi.json
-- MCP Server: https://spork.run/mcp
+- MCP Server for AI Agents: https://spork.run/mcp
 - License: MIT
