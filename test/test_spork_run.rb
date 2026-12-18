@@ -203,4 +203,30 @@ class SporkRunTest < Minitest::Test
       refute SporkRun.verify_webhook_signature(body, header, secret, tolerance_seconds: 300, now_sec: ts + 5)
     end
   end
+
+  def test_302_redirect_non_json_200_and_job_id_escaping
+    seen_url = nil
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |_method, url, _h, _b, _t|
+        seen_url = url
+        if url.end_with?("/v1/balance")
+          [302, { "location" => "https://evil.example/steal" }, "Found"]
+        elsif url.end_with?("/v1/billing/packs")
+          [200, { "content-type" => "text/html" }, "<html>not json</html>"]
+        else
+          [200, {}, '{"job_id":"ok"}']
+        end
+      end
+    )
+
+    err302 = assert_raises(SporkRun::ApiError) { client.get_balance }
+    assert_equal 302, err302.status
+
+    err_html = assert_raises(SporkRun::ApiError) { client.get_billing_packs }
+    assert_equal "invalid_response", err_html.code
+
+    client.get_job("job/../../admin")
+    assert seen_url.end_with?("/v1/jobs/job%2F..%2F..%2Fadmin")
+  end
 end

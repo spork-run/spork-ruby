@@ -42,6 +42,13 @@ pdf = spork.html_to_pdf_binary(
 File.binwrite("invoice.pdf", pdf.data)
 ```
 
+## File Uploads, Raw Captions & Error Helpers
+
+- `SporkRun::Client.new(auto_idempotency_key: true)` reads `ENV["SPORK_API_KEY"]` when `api_key:` is omitted.
+- Multipart uploads: `remove_background_file`, `remove_background_file_binary`, `image_transform_file`, `image_transform_file_binary`, `transcribe_file`, `transcribe_file_raw`.
+- Raw SRT/VTT/text captions: `transcribe_raw` and `transcribe_file_raw` return `SporkRun::RawTextResult`.
+- Queue-worker helpers on `SporkRun::ApiError`: `retryable?`, `rate_limited?`, `insufficient_credits?`.
+
 ## Verify Webhook Signatures
 
 ```ruby
