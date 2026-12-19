@@ -8,6 +8,8 @@ module SporkRun
   WEBHOOK_ID_HEADER = "webhook-id"
   WEBHOOK_TIMESTAMP_HEADER = "webhook-timestamp"
   WEBHOOK_SIGNATURE_HEADER = "webhook-signature"
+  MAX_WEBHOOK_ID_LENGTH = 256
+  MAX_SIGNATURE_HEADER_LENGTH = 4096
 
   def self.fetch_webhook_header(headers, name)
     return "" unless headers.respond_to?(:each)
@@ -49,7 +51,9 @@ module SporkRun
     webhook_id = fetch_webhook_header(headers, WEBHOOK_ID_HEADER)
     webhook_ts = fetch_webhook_header(headers, WEBHOOK_TIMESTAMP_HEADER)
     webhook_sig = fetch_webhook_header(headers, WEBHOOK_SIGNATURE_HEADER)
-    return false if webhook_id.empty? || webhook_ts.empty? || webhook_sig.empty?
+    return false if webhook_id.empty? || webhook_id.bytesize > MAX_WEBHOOK_ID_LENGTH
+    return false if /[\x00-\x20\x7f]/.match?(webhook_id)
+    return false if webhook_ts.empty? || webhook_sig.empty? || webhook_sig.bytesize > MAX_SIGNATURE_HEADER_LENGTH
     return false unless /\A[0-9]+\z/.match?(webhook_ts)
 
     ts = webhook_ts.to_i
@@ -59,15 +63,19 @@ module SporkRun
     signatures = []
     webhook_sig.split(/\s+/).each do |part|
       ver, b64 = part.split(",", 2)
-      next unless ver == "v1" && b64 && signatures.length < 5
+      next unless ver == "v1" && b64
 
       decoded = decode_base64_strict(b64)
-      signatures << decoded if decoded && decoded.bytesize == 32
+      if decoded && decoded.bytesize == 32
+        signatures << decoded
+        break if signatures.length >= 5
+      end
     end
     return false if signatures.empty?
 
     key_bytes = decode_webhook_secret(webhook_secret)
-    expected = OpenSSL::HMAC.digest("SHA256", key_bytes, "#{webhook_id}.#{webhook_ts}.#{raw_body}")
+    signed_payload = "#{webhook_id}.#{webhook_ts}.".b + raw_body.to_s.b
+    expected = OpenSSL::HMAC.digest("SHA256", key_bytes, signed_payload)
     signatures.any? { |sig| secure_compare(sig, expected) }
   end
 
@@ -85,11 +93,17 @@ module SporkRun
   end
 
   def self.secure_compare(a, b)
-    return false unless a.bytesize == b.bytesize
+    a_bin = a.to_s.b
+    b_bin = b.to_s.b
+    return false unless a_bin.bytesize == b_bin.bytesize
 
-    l = a.unpack("C*")
+    if OpenSSL.respond_to?(:fixed_length_secure_compare)
+      return OpenSSL.fixed_length_secure_compare(a_bin, b_bin)
+    end
+
+    l = a_bin.unpack("C*")
     res = 0
-    b.each_byte.with_index { |byte, i| res |= byte ^ l[i] }
+    b_bin.each_byte.with_index { |byte, i| res |= byte ^ l[i] }
     res == 0
   end
 end

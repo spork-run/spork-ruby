@@ -380,5 +380,12 @@ class SporkRunTest < Minitest::Test
     refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => "bad", "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
     refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => "+#{ts}", "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
     refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => "0", "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: 0)
+
+    # v0.2.0 hardening: ASCII-8BIT binary payload with non-ASCII bytes, unsafe id, and >4096 sig header
+    bin_body = '{"event":"job.succeeded","text":"café 🚀"}'.b
+    bin_sig = Base64.strict_encode64(OpenSSL::HMAC.digest("SHA256", raw_key, "#{id}.#{ts}.".b + bin_body))
+    assert SporkRun.verify_webhook_signature(bin_body, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{bin_sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, { "webhook-id" => "dlv_bad id", "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig} #{'x' * 4100}" }, secret, tolerance_seconds: 300, now_sec: ts)
   end
 end
