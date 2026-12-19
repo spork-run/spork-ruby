@@ -206,25 +206,39 @@ class SporkRunTest < Minitest::Test
   end
 
   def test_verify_webhook_signature_rotated_utf8_and_fuzz
-    secret = "whsec_test_123"
+    require "base64"
+    require "securerandom"
+
+    raw_key = SecureRandom.random_bytes(32)
+    secret = "whsec_#{Base64.strict_encode64(raw_key)}"
+    id = "dlv_0123456789abcdef01234567"
     body = '{"event":"job.succeeded","job_id":"job_1","title":"Café 日本語 🚀"}'
     ts = 1_760_000_000
-    sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{body}")
+    sig = Base64.strict_encode64(OpenSSL::HMAC.digest("SHA256", raw_key, "#{id}.#{ts}.#{body}"))
+    old_sig = Base64.strict_encode64(SecureRandom.random_bytes(32))
+    mk_headers = ->(sig_hdr, ts_val = ts.to_s, id_val = id) { { "Webhook-Id" => id_val, "Webhook-Timestamp" => ts_val, "Webhook-Signature" => sig_hdr } }
 
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 300)
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts - 300)
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig.upcase}", secret, tolerance_seconds: 300, now_sec: ts)
-    assert SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{'0' * 64},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
-    too_many = "t=#{ts}," + ("v1=#{'0' * 64}," * 5) + "v1=#{sig}"
-    refute SporkRun.verify_webhook_signature(body, too_many, secret, tolerance_seconds: 300, now_sec: ts + 5)
-    refute SporkRun.verify_webhook_signature("#{body} ", "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 5)
-    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts + 301)
-    refute SporkRun.verify_webhook_signature(body, "t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts - 301)
+    assert SporkRun.verify_webhook_signature(body, mk_headers.call("v1,#{sig}"), secret, tolerance_seconds: 300, now_sec: ts + 300)
+    assert SporkRun.verify_webhook_signature(body, mk_headers.call("v1,#{sig}"), secret, tolerance_seconds: 300, now_sec: ts - 300)
+    # Rack / Rails env HTTP_* style headers
+    assert SporkRun.verify_webhook_signature(body, { "HTTP_WEBHOOK_ID" => id, "HTTP_WEBHOOK_TIMESTAMP" => ts.to_s, "HTTP_WEBHOOK_SIGNATURE" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
+    assert SporkRun.verify_webhook_signature(body, mk_headers.call("v1,#{old_sig} v1,#{sig}"), secret, tolerance_seconds: 300, now_sec: ts + 5)
 
-    fuzz = ["", "t=", "v1=zz", "t=abc,v1=deadbeef", "t=-1,v1=#{sig}", "t=#{ts},v2=#{sig}"]
-    200.times { |i| fuzz << "t=#{ts + (i % 50)},v1=#{'a' * (i % 70)}" }
+    # Legacy whsec_spork_* UTF-8 fallback
+    legacy_secret = "whsec_spork_legacy_secret"
+    legacy_sig = Base64.strict_encode64(OpenSSL::HMAC.digest("SHA256", legacy_secret, "#{id}.#{ts}.#{body}"))
+    assert SporkRun.verify_webhook_signature(body, mk_headers.call("v1,#{legacy_sig}"), legacy_secret, tolerance_seconds: 300, now_sec: ts)
+
+    too_many = ("v1,#{old_sig} " * 5) + "v1,#{sig}"
+    refute SporkRun.verify_webhook_signature(body, mk_headers.call(too_many), secret, tolerance_seconds: 300, now_sec: ts + 5)
+    refute SporkRun.verify_webhook_signature("#{body} ", mk_headers.call("v1,#{sig}"), secret, tolerance_seconds: 300, now_sec: ts + 5)
+    refute SporkRun.verify_webhook_signature(body, mk_headers.call("v1,#{sig}"), secret, tolerance_seconds: 300, now_sec: ts + 301)
+    refute SporkRun.verify_webhook_signature(body, mk_headers.call("v1,#{sig}"), secret, tolerance_seconds: 300, now_sec: ts - 301)
+
+    fuzz = ["", "v1,", "v1,zz", "v2,#{sig}"]
+    200.times { |i| fuzz << "v1,#{'A' * (i % 60)}" }
     fuzz.each do |header|
-      refute SporkRun.verify_webhook_signature(body, header, secret, tolerance_seconds: 300, now_sec: ts + 5)
+      refute SporkRun.verify_webhook_signature(body, mk_headers.call(header), secret, tolerance_seconds: 300, now_sec: ts + 5)
     end
   end
 
@@ -318,13 +332,18 @@ class SporkRunTest < Minitest::Test
     assert_equal false, settled[1][:ok]
     assert_equal({ ok: true, value: 30 }, settled[2])
 
-    secret = "whsec_evt"
+    require "base64"
+    require "securerandom"
+
+    raw_key = SecureRandom.random_bytes(32)
+    secret = "whsec_#{Base64.strict_encode64(raw_key)}"
+    id = "dlv_evt_88"
     ts = 1_760_000_000
     payload = '{"event":"job.succeeded","job_id":"job_88"}'
-    sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{payload}")
-    evt = SporkRun.parse_webhook_event(payload, "t=#{ts},v1=#{sig}", secret, now_sec: ts)
+    sig = Base64.strict_encode64(OpenSSL::HMAC.digest("SHA256", raw_key, "#{id}.#{ts}.#{payload}"))
+    evt = SporkRun.parse_webhook_event(payload, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig}" }, secret, now_sec: ts)
     assert_equal "job_88", evt["job_id"]
-    assert_raises(SporkRun::Error) { SporkRun.parse_webhook_event(payload, "bad", secret, now_sec: ts) }
+    assert_raises(SporkRun::Error) { SporkRun.parse_webhook_event(payload, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "bad" }, secret, now_sec: ts) }
   end
 
   def test_ephyra_parity_503_retry_after_strict_webhook_and_crlf_guards
@@ -348,13 +367,18 @@ class SporkRunTest < Minitest::Test
     assert_equal 1, calls
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2.0
 
-    secret = "whsec_strict"
+    require "base64"
+    require "securerandom"
+
+    raw_key = SecureRandom.random_bytes(32)
+    secret = "whsec_#{Base64.strict_encode64(raw_key)}"
+    id = "dlv_strict_1"
     ts = 1_760_000_000
     body = '{"event":"job.succeeded"}'
-    sig = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{ts}.#{body}")
-    refute SporkRun.verify_webhook_signature(body, "t=#{ts},t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts)
-    refute SporkRun.verify_webhook_signature(body, "t=bad,t=#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts)
-    refute SporkRun.verify_webhook_signature(body, "t=+#{ts},v1=#{sig}", secret, tolerance_seconds: 300, now_sec: ts)
-    refute SporkRun.verify_webhook_signature(body, "t=0,v1=#{sig}", secret, tolerance_seconds: 300, now_sec: 0)
+    sig = Base64.strict_encode64(OpenSSL::HMAC.digest("SHA256", raw_key, "#{id}.#{ts}.#{body}"))
+    refute SporkRun.verify_webhook_signature(body, { "webhook-id" => "", "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => "bad", "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => "+#{ts}", "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
+    refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => "0", "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: 0)
   end
 end

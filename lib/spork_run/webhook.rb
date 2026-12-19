@@ -1,44 +1,79 @@
 # frozen_string_literal: true
 
+require "base64"
 require "json"
 require "openssl"
 
 module SporkRun
-  WEBHOOK_SIGNATURE_HEADER = "X-Spork-Signature"
+  WEBHOOK_ID_HEADER = "webhook-id"
+  WEBHOOK_TIMESTAMP_HEADER = "webhook-timestamp"
+  WEBHOOK_SIGNATURE_HEADER = "webhook-signature"
 
-  def self.verify_webhook_signature(raw_body, signature_header, webhook_secret, tolerance_seconds: 300, now_sec: Time.now.to_i)
-    return false if signature_header.nil? || signature_header.empty? || webhook_secret.nil? || webhook_secret.empty? || tolerance_seconds < 0
+  def self.fetch_webhook_header(headers, name)
+    return "" unless headers.respond_to?(:each)
 
-    ts = nil
-    signatures = []
-    signature_header.split(",").each do |part|
-      k, v = part.split("=", 2)
-      next unless k && v
+    target = name.downcase
+    rack_target = "http_#{target.tr('-', '_')}"
+    headers.each do |k, v|
+      next unless k
 
-      k = k.strip
-      v = v.strip
-      if k == "t"
-        return false if !ts.nil? || !/\A[0-9]+\z/.match?(v)
-
-        parsed = v.to_i
-        return false if parsed <= 0
-
-        ts = parsed
-      elsif k == "v1" && /\A[0-9a-fA-F]{64}\z/.match?(v) && signatures.length < 5
-        signatures << v.downcase
+      norm = k.to_s.downcase
+      if norm == target || norm == rack_target
+        val = v.is_a?(Array) ? v.first : v
+        return val.to_s.strip
       end
     end
+    ""
+  end
 
-    return false if ts.nil? || signatures.empty?
+  def self.decode_base64_strict(str)
+    return nil if str.nil? || str.empty? || (str.bytesize % 4) != 0 || !/\A[A-Za-z0-9+\/]+={0,2}\z/.match?(str)
+
+    decoded = Base64.strict_decode64(str)
+    decoded.empty? ? nil : decoded
+  rescue ArgumentError
+    nil
+  end
+
+  def self.decode_webhook_secret(webhook_secret)
+    if webhook_secret.start_with?("whsec_")
+      decoded = decode_base64_strict(webhook_secret[6..])
+      return decoded if decoded
+    end
+    webhook_secret.b
+  end
+
+  def self.verify_webhook_signature(raw_body, headers, webhook_secret, tolerance_seconds: 300, now_sec: Time.now.to_i)
+    return false if headers.nil? || webhook_secret.nil? || webhook_secret.empty? || tolerance_seconds < 0
+
+    webhook_id = fetch_webhook_header(headers, WEBHOOK_ID_HEADER)
+    webhook_ts = fetch_webhook_header(headers, WEBHOOK_TIMESTAMP_HEADER)
+    webhook_sig = fetch_webhook_header(headers, WEBHOOK_SIGNATURE_HEADER)
+    return false if webhook_id.empty? || webhook_ts.empty? || webhook_sig.empty?
+    return false unless /\A[0-9]+\z/.match?(webhook_ts)
+
+    ts = webhook_ts.to_i
+    return false if ts <= 0
     return false if (now_sec - ts).abs > tolerance_seconds
 
-    expected = OpenSSL::HMAC.hexdigest("SHA256", webhook_secret, "#{ts}.#{raw_body}")
+    signatures = []
+    webhook_sig.split(/\s+/).each do |part|
+      ver, b64 = part.split(",", 2)
+      next unless ver == "v1" && b64 && signatures.length < 5
+
+      decoded = decode_base64_strict(b64)
+      signatures << decoded if decoded && decoded.bytesize == 32
+    end
+    return false if signatures.empty?
+
+    key_bytes = decode_webhook_secret(webhook_secret)
+    expected = OpenSSL::HMAC.digest("SHA256", key_bytes, "#{webhook_id}.#{webhook_ts}.#{raw_body}")
     signatures.any? { |sig| secure_compare(sig, expected) }
   end
 
-  def self.parse_webhook_event(raw_body, signature_header, webhook_secret, tolerance_seconds: 300, now_sec: Time.now.to_i)
-    unless verify_webhook_signature(raw_body, signature_header, webhook_secret, tolerance_seconds: tolerance_seconds, now_sec: now_sec)
-      raise Error, "Invalid or expired X-Spork-Signature header."
+  def self.parse_webhook_event(raw_body, headers, webhook_secret, tolerance_seconds: 300, now_sec: Time.now.to_i)
+    unless verify_webhook_signature(raw_body, headers, webhook_secret, tolerance_seconds: tolerance_seconds, now_sec: now_sec)
+      raise Error, "Invalid or expired Standard Webhooks signature."
     end
 
     parsed = JSON.parse(raw_body.to_s)

@@ -80,9 +80,10 @@ results = spork.batch_settled(urls, concurrency: 8) { |u| spork.url_to_markdown(
 ## Verify Webhook Signatures
 
 ```ruby
+# Verifies Standard Webhooks headers (webhook-id, webhook-timestamp, webhook-signature)
 event = SporkRun.parse_webhook_event(
   request.raw_post,
-  request.headers[SporkRun::WEBHOOK_SIGNATURE_HEADER],
+  request.headers,
   ENV.fetch("SPORK_WEBHOOK_SECRET")
 )
 ```

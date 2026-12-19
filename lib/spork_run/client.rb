@@ -280,8 +280,10 @@ module SporkRun
       request_json("POST", Endpoints::WEBHOOK_SECRET_ROTATE, payload: {})
     end
 
-    def test_webhook(webhook_url)
-      request_json("POST", Endpoints::WEBHOOK_TEST, payload: { "webhook_url" => webhook_url })
+    def test_webhook(webhook_url, webhook_format: nil)
+      payload = { "webhook_url" => webhook_url }
+      payload["webhook_format"] = webhook_format if webhook_format && !webhook_format.to_s.empty?
+      request_json("POST", Endpoints::WEBHOOK_TEST, payload: payload)
     end
 
     def list_webhook_deliveries(limit: 25)
