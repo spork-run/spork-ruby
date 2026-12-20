@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "base64"
 require "json"
 require "openssl"
 
@@ -31,7 +30,8 @@ module SporkRun
   def self.decode_base64_strict(str)
     return nil if str.nil? || str.empty? || (str.bytesize % 4) != 0 || !/\A[A-Za-z0-9+\/]+={0,2}\z/.match?(str)
 
-    decoded = Base64.strict_decode64(str)
+    # String#unpack1("m0") is strict Base64 without the base64 gem (bundled, not default, since Ruby 3.4).
+    decoded = str.unpack1("m0")
     decoded.empty? ? nil : decoded
   rescue ArgumentError
     nil

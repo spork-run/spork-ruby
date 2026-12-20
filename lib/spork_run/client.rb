@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require "cgi"
 require "json"
 require "net/http"
+require "openssl"
 require "pathname"
 require "securerandom"
 require "socket"
@@ -40,6 +40,8 @@ module SporkRun
   }.freeze
 
   class Client
+    TRANSPORT_ERRORS = [Timeout::Error, IOError, SystemCallError, SocketError, OpenSSL::SSL::SSLError, Net::HTTPBadResponse].freeze
+
     def initialize(api_key: nil, base_url: DEFAULT_BASE_URL, timeout: 60, max_retries: 2, auto_idempotency_key: false, transport: nil)
       resolved = api_key.nil? ? ENV["SPORK_API_KEY"].to_s : api_key.to_s
       trimmed_key = resolved.gsub(/\A[ \t]+|[ \t]+\z/, "")
@@ -160,15 +162,15 @@ module SporkRun
     end
 
     def get_job(job_id)
-      request_json("GET", "#{Endpoints::JOBS}/#{CGI.escape(job_id.to_s)}")
+      request_json("GET", "#{Endpoints::JOBS}/#{escape_path_segment(job_id)}")
     end
 
     def delete_job(job_id)
-      request_json("DELETE", "#{Endpoints::JOBS}/#{CGI.escape(job_id.to_s)}")
+      request_json("DELETE", "#{Endpoints::JOBS}/#{escape_path_segment(job_id)}")
     end
 
     def download_job(job_id)
-      request_binary("GET", "#{Endpoints::JOBS}/#{CGI.escape(job_id.to_s)}/download")
+      request_binary("GET", "#{Endpoints::JOBS}/#{escape_path_segment(job_id)}/download")
     end
 
     def get_usage(days: 30)
@@ -178,6 +180,38 @@ module SporkRun
 
     def get_billing_packs
       request_json("GET", Endpoints::BILLING_PACKS)
+    end
+
+    # Lists the workspace's Stripe subscriptions (0 credits).
+    # @return [Hash] +{"subscriptions" => [...]}+
+    def list_billing_subscriptions
+      request_json("GET", Endpoints::BILLING_SUBSCRIPTIONS)
+    end
+
+    # Creates a Stripe Checkout session for a credit pack (+pack_id+) or a monthly plan (+plan_id+).
+    # @param success_url [String] public https:// URL on an allowed origin
+    # @param cancel_url [String] public https:// URL on an allowed origin
+    # @param pack_id [String, nil] one of "2k", "11k", "25k", "150k"
+    # @param plan_id [String, nil] one of "starter", "builder", "growth", "scale"
+    # @return [Hash] includes +"checkout_url"+ and +"session_id"+
+    def create_billing_checkout(success_url:, cancel_url:, pack_id: nil, plan_id: nil)
+      payload = { "success_url" => success_url, "cancel_url" => cancel_url }
+      payload["pack_id"] = pack_id.to_s unless pack_id.nil? || pack_id.to_s.empty?
+      payload["plan_id"] = plan_id.to_s unless plan_id.nil? || plan_id.to_s.empty?
+      request_json("POST", Endpoints::BILLING_CHECKOUT, payload: payload)
+    end
+
+    # Creates a Stripe Billing Portal session.
+    # @param return_url [String] public https:// URL Stripe redirects back to
+    # @return [Hash] +{"portal_url" => "..."}+
+    def create_billing_portal(return_url:)
+      request_json("POST", Endpoints::BILLING_PORTAL, payload: { "return_url" => return_url })
+    end
+
+    # Exports the account's data as JSON (GDPR Art. 15/20). Owner-only; limited to 5 exports per hour.
+    # @return [Hash]
+    def export_account_data
+      request_json("GET", Endpoints::ACCOUNT_EXPORT)
     end
 
     def remove_background(params = nil, idempotency_key: nil, **kwargs)
@@ -249,7 +283,8 @@ module SporkRun
     end
 
     def transcribe_raw(params = nil, idempotency_key: nil, **kwargs)
-      decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, payload: normalize_params(params, kwargs).merge("response" => "raw"), accept: "text/plain, text/vtt, application/x-subrip", idempotency_key: idempotency_key))
+      fields = normalize_params(params, kwargs).merge("response" => "raw")
+      decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, payload: fields, accept: raw_transcript_accept(fields), idempotency_key: idempotency_key))
     end
 
     def transcribe_file(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
@@ -260,8 +295,9 @@ module SporkRun
 
     def transcribe_file_raw(file, filename: nil, content_type: nil, params: {}, idempotency_key: nil)
       raw_bytes, name, mime = resolve_file_input(file, filename: filename, content_type: content_type)
-      ct, body = encode_multipart("file", raw_bytes, name, mime, normalize_params(params).merge("response" => "raw"))
-      decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, raw_body: body, content_type: ct, accept: "text/plain, text/vtt, application/x-subrip", idempotency_key: idempotency_key))
+      fields = normalize_params(params).merge("response" => "raw")
+      ct, body = encode_multipart("file", raw_bytes, name, mime, fields)
+      decode_raw_text_response(*execute("POST", Endpoints::TRANSCRIBE, raw_body: body, content_type: ct, accept: raw_transcript_accept(fields), idempotency_key: idempotency_key))
     end
 
     def generate_image(params = nil, idempotency_key: nil, **kwargs)
@@ -293,6 +329,20 @@ module SporkRun
 
     private
 
+    # Path segments must use %20 (not "+") for spaces and must escape "/".
+    def escape_path_segment(value)
+      URI.encode_www_form_component(value.to_s).gsub("+", "%20")
+    end
+
+    # The server picks VTT over plain text whenever Accept lists text/vtt, so only advertise the format asked for.
+    def raw_transcript_accept(fields)
+      case fields["response_format"].to_s.strip.downcase
+      when "vtt" then "text/vtt"
+      when "srt" then "application/x-subrip"
+      else "text/plain"
+      end
+    end
+
     def normalize_params(params, kwargs = nil)
       out = {}
       if params
@@ -317,7 +367,15 @@ module SporkRun
                       raise TypeError, "file must be a binary String, Pathname, File, or IO object (got #{file.class})"
                     end
 
+                    # Rails/Rack uploads expose the browser filename and MIME type; their #path is a random tempfile.
+                    if file.respond_to?(:original_filename) && !file.original_filename.to_s.empty?
+                      inferred_name ||= file.original_filename.to_s
+                    end
+                    if (content_type.nil? || content_type.to_s.empty?) && file.respond_to?(:content_type) && file.content_type.is_a?(String)
+                      content_type = file.content_type
+                    end
                     inferred_name ||= File.basename(file.path) if file.respond_to?(:path) && file.path
+                    file.binmode if file.respond_to?(:binmode)
                     file.read.to_s
                   end
 
@@ -343,6 +401,17 @@ module SporkRun
         next if v.nil?
 
         safe_k = k.to_s.tr("\"\r\n", "")
+        # Secondary uploads (bg_image_file, watermark_file) are passed in params as a Pathname or IO.
+        if v.is_a?(Pathname) || v.respond_to?(:read)
+          extra_bytes, extra_name, extra_ct = resolve_file_input(v)
+          extra_name = extra_name.tr("\"\r\n", "")
+          extra_name = "upload" if extra_name.empty?
+          parts << +"--#{boundary}\r\nContent-Disposition: form-data; name=\"#{safe_k}\"; filename=\"#{extra_name}\"\r\nContent-Type: #{extra_ct.to_s.tr("\r\n", "")}\r\n\r\n"
+          parts << extra_bytes.b
+          parts << +"\r\n"
+          next
+        end
+
         val = case v
               when true then "true"
               when false then "false"
@@ -427,7 +496,7 @@ module SporkRun
           norm_headers = {}
           raw_headers.each { |k, v| norm_headers[k.to_s.downcase] = v.to_s }
           last = [status.to_i, norm_headers, body.to_s]
-        rescue Timeout::Error, IOError, SystemCallError, SocketError => e
+        rescue *TRANSPORT_ERRORS => e
           raise TransportError, "Spork HTTP transport error: #{e.message}" if !can_retry || i == attempts - 1
 
           sleep([4.0, 0.3 * (2**i)].min + (rand * 0.4))
@@ -489,7 +558,9 @@ module SporkRun
         content_type: headers["content-type"] || "application/octet-stream",
         job_id: headers["x-job-id"],
         credits_charged: headers["x-credits-charged"].to_i,
-        result_url: headers["x-result-url"].to_s.empty? ? nil : headers["x-result-url"]
+        result_url: headers["x-result-url"].to_s.empty? ? nil : headers["x-result-url"],
+        credits_remaining: parse_optional_int(headers["x-credits-remaining"]),
+        idempotent_replayed: headers["idempotent-replayed"].to_s.casecmp?("true")
       )
     end
 
@@ -500,8 +571,15 @@ module SporkRun
         text: body.dup.force_encoding(Encoding::UTF_8),
         content_type: headers["content-type"] || "text/plain; charset=utf-8",
         job_id: headers["x-job-id"],
-        credits_charged: headers["x-credits-charged"].to_i
+        credits_charged: headers["x-credits-charged"].to_i,
+        credits_remaining: parse_optional_int(headers["x-credits-remaining"]),
+        idempotent_replayed: headers["idempotent-replayed"].to_s.casecmp?("true")
       )
+    end
+
+    def parse_optional_int(val)
+      s = val.to_s.strip
+      /\A-?\d+\z/.match?(s) ? s.to_i : nil
     end
 
     def request_json(method, path, payload: nil, idempotency_key: nil)

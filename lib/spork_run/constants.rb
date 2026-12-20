@@ -11,6 +11,10 @@ module SporkRun
     JOBS = "/v1/jobs"
     USAGE = "/v1/usage"
     BILLING_PACKS = "/v1/billing/packs"
+    BILLING_CHECKOUT = "/v1/billing/checkout"
+    BILLING_PORTAL = "/v1/billing/portal"
+    BILLING_SUBSCRIPTIONS = "/v1/billing/subscriptions"
+    ACCOUNT_EXPORT = "/v1/account/export"
     BG_REMOVE = "/v1/bg-remove"
     IMAGE = "/v1/image"
     PDF = "/v1/pdf"
@@ -138,6 +142,18 @@ module SporkRun
     TEXT = "text"
     SRT = "srt"
     VTT = "vtt"
+  end
+
+  module WebhookFormat
+    AUTO = "auto"
+    SPORK = "spork"
+    SLACK = "slack"
+    DISCORD = "discord"
+    TELEGRAM = "telegram"
+    TEAMS = "teams"
+    GOOGLE_CHAT = "google_chat"
+    MATTERMOST = "mattermost"
+    NTFY = "ntfy"
   end
 
 end

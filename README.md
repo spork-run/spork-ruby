@@ -71,6 +71,13 @@ require "pathname"
 cutout = spork.remove_background_file_binary(Pathname("product.jpg"), params: { crop: true, store: false })
 srt = spork.transcribe_file_raw(Pathname("clip.mp3"), params: { response_format: "srt" })
 
+# Rails uploads (ActionDispatch::Http::UploadedFile) keep their original filename and MIME type
+cutout = spork.remove_background_file(params[:photo])
+
+# Second files (bg_image_file, watermark_file) go in params as a Pathname or IO
+branded = spork.image_transform_file_binary(Pathname("hero.jpg"), params: { watermark_file: Pathname("logo.png"), watermark_position: "bottom-right" })
+branded.credits_remaining # from X-Credits-Remaining; branded.idempotent_replayed is true on an Idempotency-Key replay
+
 # Preserve partial results across concurrent calls
 results = spork.batch_settled(urls, concurrency: 8) { |u| spork.url_to_markdown(url: u, only_main_content: true) }
 ```
@@ -101,7 +108,7 @@ event = SporkRun.parse_webhook_event(
 | Audio transcription (Whisper, SRT/VTT) | `transcribe`, `transcribe_raw`, `transcribe_file`, `transcribe_file_raw` | `POST /v1/transcribe` | 1 credit/min ($0.30/hr) |
 | FLUX.2 image generation & editing | `generate_image`, `generate_image_binary` | `POST /v1/image-generate` | from 2 credits ($0.01) |
 
-Account, jobs & webhooks (0 credits): `get_balance`, `estimate_cost`, `list_jobs`, `get_job`, `delete_job`, `download_job`, `get_usage`, `get_billing_packs`, `get_webhook_secret`, `rotate_webhook_secret`, `test_webhook`, `list_webhook_deliveries`.
+Account, jobs & webhooks (0 credits): `get_balance`, `estimate_cost`, `list_jobs`, `get_job`, `delete_job`, `download_job`, `get_usage`, `get_billing_packs`, `list_billing_subscriptions`, `create_billing_checkout`, `create_billing_portal`, `export_account_data`, `get_webhook_secret`, `rotate_webhook_secret`, `test_webhook`, `list_webhook_deliveries`.
 
 ## Security & Supply Chain
 

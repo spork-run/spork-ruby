@@ -31,6 +31,6 @@ module SporkRun
     end
   end
 
-  BinaryResult = Struct.new(:data, :content_type, :job_id, :credits_charged, :result_url, keyword_init: true)
-  RawTextResult = Struct.new(:text, :content_type, :job_id, :credits_charged, keyword_init: true)
+  BinaryResult = Struct.new(:data, :content_type, :job_id, :credits_charged, :result_url, :credits_remaining, :idempotent_replayed, keyword_init: true)
+  RawTextResult = Struct.new(:text, :content_type, :job_id, :credits_charged, :credits_remaining, :idempotent_replayed, keyword_init: true)
 end

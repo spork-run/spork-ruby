@@ -388,4 +388,94 @@ class SporkRunTest < Minitest::Test
     refute SporkRun.verify_webhook_signature(body, { "webhook-id" => "dlv_bad id", "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig}" }, secret, tolerance_seconds: 300, now_sec: ts)
     refute SporkRun.verify_webhook_signature(body, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig} #{'x' * 4100}" }, secret, tolerance_seconds: 300, now_sec: ts)
   end
+
+  def test_billing_account_export_path_escaping_and_result_headers
+    seen = []
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |method, url, headers, body, _t|
+        seen << { method: method, url: url, accept: headers["Accept"], body: body }
+        if url.end_with?("/v1/billing/checkout")
+          [200, {}, '{"checkout_url":"https://checkout.stripe.com/c/1","session_id":"cs_1","pack_id":"2k"}']
+        elsif url.end_with?("/v1/billing/portal")
+          [200, {}, '{"portal_url":"https://billing.stripe.com/p/1"}']
+        elsif url.end_with?("/v1/billing/subscriptions")
+          [200, {}, '{"subscriptions":[]}']
+        elsif url.end_with?("/v1/account/export")
+          [200, {}, '{"account":{"id":"acct_1"}}']
+        elsif url.end_with?("/v1/screenshot")
+          [200, { "content-type" => "image/png", "x-job-id" => "job_png", "x-credits-charged" => "1", "x-credits-remaining" => "998", "idempotent-replayed" => "true" }, "PNG"]
+        else
+          [200, {}, '{"job_id":"ok"}']
+        end
+      end
+    )
+
+    co = client.create_billing_checkout(pack_id: "2k", success_url: "https://spork.run/ok", cancel_url: "https://spork.run/no")
+    assert_equal "cs_1", co["session_id"]
+    assert_equal "POST", seen[0][:method]
+    assert_equal({ "success_url" => "https://spork.run/ok", "cancel_url" => "https://spork.run/no", "pack_id" => "2k" }, JSON.parse(seen[0][:body]))
+    assert_equal "https://billing.stripe.com/p/1", client.create_billing_portal(return_url: "https://spork.run/app")["portal_url"]
+    assert_equal({ "return_url" => "https://spork.run/app" }, JSON.parse(seen[1][:body]))
+    assert_equal [], client.list_billing_subscriptions["subscriptions"]
+    assert_equal "acct_1", client.export_account_data["account"]["id"]
+    assert_equal "GET", seen[3][:method]
+
+    client.get_job("job 1+2")
+    assert seen.last[:url].end_with?("/v1/jobs/job%201%2B2")
+
+    png = client.screenshot_binary(url: "https://example.com")
+    assert_equal 998, png.credits_remaining
+    assert_equal true, png.idempotent_replayed
+    assert_nil client.download_job("job_dl").credits_remaining
+  end
+
+  def test_transcribe_raw_accept_extra_upload_fields_and_rails_uploads
+    seen = []
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      transport: lambda do |_m, _u, headers, body, _t|
+        seen << { accept: headers["Accept"], body: body }
+        if headers["Accept"] == "application/json"
+          [200, {}, '{"job_id":"job_j"}']
+        else
+          [200, { "content-type" => "text/plain", "x-job-id" => "job_t", "x-credits-charged" => "1" }, "hello"]
+        end
+      end
+    )
+
+    # Without response_format the server must not be told text/vtt is acceptable (it would pick VTT).
+    client.transcribe_raw(audio_url: "https://example.com/a.mp3")
+    assert_equal "text/plain", seen[0][:accept]
+    client.transcribe_raw(audio_url: "https://example.com/a.mp3", response_format: "vtt")
+    assert_equal "text/vtt", seen[1][:accept]
+    client.transcribe_file_raw("MP3", filename: "a.mp3", params: { response_format: "srt" })
+    assert_equal "application/x-subrip", seen[2][:accept]
+
+    # Secondary file fields (bg_image_file / watermark_file) are sent as file parts.
+    client.image_transform_file("IMG", filename: "a.png", params: { watermark_file: StringIO.new("WMARK"), watermark_position: "center" })
+    assert_includes seen[3][:body], 'name="watermark_file"; filename="upload"'
+    assert_includes seen[3][:body], "WMARK"
+    assert_includes seen[3][:body], "name=\"watermark_position\"\r\n\r\ncenter"
+
+    # Rails/Rack UploadedFile-style objects: use original_filename and content_type, not the tempfile path.
+    upload = Struct.new(:original_filename, :content_type, :path) do
+      def read
+        "RAILSBYTES"
+      end
+    end.new("cat photo.jpg", "image/jpeg", "/tmp/RackMultipart20250101-1-abc")
+    client.remove_background_file(upload)
+    assert_includes seen[4][:body], 'name="image_file"; filename="cat photo.jpg"'
+    assert_includes seen[4][:body], "Content-Type: image/jpeg"
+    assert_includes seen[4][:body], "RAILSBYTES"
+  end
+
+  def test_tls_errors_raise_transport_error
+    client = SporkRun::Client.new(
+      api_key: "spork_live_abc",
+      max_retries: 0,
+      transport: ->(*_args) { raise OpenSSL::SSL::SSLError, "handshake failed" }
+    )
+    assert_raises(SporkRun::TransportError) { client.get_balance }
+  end
 end
