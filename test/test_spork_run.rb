@@ -339,10 +339,10 @@ class SporkRunTest < Minitest::Test
     secret = "whsec_#{Base64.strict_encode64(raw_key)}"
     id = "dlv_evt_88"
     ts = 1_760_000_000
-    payload = '{"event":"job.succeeded","job_id":"job_88"}'
+    payload = '{"id":"dlv_evt_88","event":"job.succeeded","timestamp":"2025-10-09T08:53:20.000Z","data":{"job_id":"job_88","status":"succeeded","credits_used":2}}'
     sig = Base64.strict_encode64(OpenSSL::HMAC.digest("SHA256", raw_key, "#{id}.#{ts}.#{payload}"))
     evt = SporkRun.parse_webhook_event(payload, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "v1,#{sig}" }, secret, now_sec: ts)
-    assert_equal "job_88", evt["job_id"]
+    assert_equal "job_88", evt["data"]["job_id"]
     assert_raises(SporkRun::Error) { SporkRun.parse_webhook_event(payload, { "webhook-id" => id, "webhook-timestamp" => ts.to_s, "webhook-signature" => "bad" }, secret, now_sec: ts) }
   end
 
