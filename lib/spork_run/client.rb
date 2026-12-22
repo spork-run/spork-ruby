@@ -560,7 +560,8 @@ module SporkRun
         credits_charged: headers["x-credits-charged"].to_i,
         result_url: headers["x-result-url"].to_s.empty? ? nil : headers["x-result-url"],
         credits_remaining: parse_optional_int(headers["x-credits-remaining"]),
-        idempotent_replayed: headers["idempotent-replayed"].to_s.casecmp?("true")
+        idempotent_replayed: headers["idempotent-replayed"].to_s.casecmp?("true"),
+        partial_load: headers["x-partial-load"].to_s.casecmp?("true")
       )
     end
 

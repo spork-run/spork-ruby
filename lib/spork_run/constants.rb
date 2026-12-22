@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Generated from OpenAPI 0.8.0 (fcf704e4e868). Do not edit manually.
+# Generated from OpenAPI 0.8.0 (071b9ec9fb9e). Do not edit manually.
 
 module SporkRun
   API_VERSION = "0.8.0"
