@@ -404,7 +404,7 @@ class SporkRunTest < Minitest::Test
         elsif url.end_with?("/v1/account/export")
           [200, {}, '{"account":{"id":"acct_1"}}']
         elsif url.end_with?("/v1/screenshot")
-          [200, { "content-type" => "image/png", "x-job-id" => "job_png", "x-credits-charged" => "1", "x-credits-remaining" => "998", "idempotent-replayed" => "true" }, "PNG"]
+          [200, { "content-type" => "image/png", "x-job-id" => "job_png", "x-credits-charged" => "1", "x-credits-remaining" => "998", "idempotent-replayed" => "true", "x-partial-load" => "true" }, "PNG"]
         else
           [200, {}, '{"job_id":"ok"}']
         end
@@ -427,6 +427,8 @@ class SporkRunTest < Minitest::Test
     png = client.screenshot_binary(url: "https://example.com")
     assert_equal 998, png.credits_remaining
     assert_equal true, png.idempotent_replayed
+    assert_equal true, png.partial_load
+    assert_equal false, client.download_job("job_dl").partial_load
     assert_nil client.download_job("job_dl").credits_remaining
   end
 
